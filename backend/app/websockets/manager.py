@@ -1,111 +1,80 @@
-"""Rejestr połączeń WebSocket.
-
-Połączenia są grupowane pod kluczami tekstowymi:
-- ``channel:general`` — kanał testowy,
-- ``user:<id>`` — wszystkie połączenia danego użytkownika (prywatne rozmowy).
-
-Każde połączenie pamięta hash tokenu sesji i czas jej wygaśnięcia, dzięki
-czemu wylogowanie i wygaśnięcie sesji faktycznie zamykają gniazdo.
-"""
-import logging
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+import asyncio
+import threading
 
 from fastapi import WebSocket
-
-from app.core.timeutil import as_utc
-
-logger = logging.getLogger("szept.ws")
-
-CLOSE_POLICY = 1008
-CLOSE_TOO_BIG = 1009
-
-GENERAL_KEY = "channel:general"
-
-
-def user_key(user_id: int) -> str:
-    return f"user:{user_id}"
-
-
-@dataclass(eq=False)
-class Connection:
-    websocket: WebSocket
-    user_id: int
-    token_hash: str
-    expires_at: datetime
-    keys: set[str] = field(default_factory=set)
-
-    def is_expired(self) -> bool:
-        return as_utc(self.expires_at) <= datetime.now(timezone.utc)
 
 
 class ConnectionManager:
     def __init__(self):
-        self.groups: dict[str, set[Connection]] = {}
+        self.connections: dict[str, set[WebSocket]] = {
+            "general": set(),
+        }
+        self._session_connections: dict[int, set[WebSocket]] = {}
+        self._connection_sessions: dict[WebSocket, int] = {}
+        self._connection_loops: dict[WebSocket, asyncio.AbstractEventLoop] = {}
+        self._lock = threading.RLock()
 
-    async def connect(self, connection: Connection, *keys: str) -> None:
-        await connection.websocket.accept()
+    async def connect(self, websocket: WebSocket, channel: str, session_id: int):
+        await websocket.accept()
+        with self._lock:
+            self.connections.setdefault(channel, set()).add(websocket)
+            self._session_connections.setdefault(session_id, set()).add(websocket)
+            self._connection_sessions[websocket] = session_id
+            self._connection_loops[websocket] = asyncio.get_running_loop()
 
-        for key in keys:
-            self.groups.setdefault(key, set()).add(connection)
-            connection.keys.add(key)
+    def disconnect(self, websocket: WebSocket, channel: str):
+        with self._lock:
+            connections = self.connections.get(channel)
 
-    def disconnect(self, connection: Connection) -> None:
-        for key in list(connection.keys):
-            members = self.groups.get(key)
+            if connections is not None:
+                connections.discard(websocket)
 
-            if members is not None:
-                members.discard(connection)
+            session_id = self._connection_sessions.pop(websocket, None)
+            self._connection_loops.pop(websocket, None)
+            if session_id is not None:
+                session_connections = self._session_connections.get(session_id)
+                if session_connections is not None:
+                    session_connections.discard(websocket)
+                    if not session_connections:
+                        self._session_connections.pop(session_id, None)
 
-                if not members:
-                    del self.groups[key]
+    def invalidate_session(self, session_id: int) -> None:
+        """Close every socket authenticated by a revoked session."""
+        with self._lock:
+            websockets = tuple(self._session_connections.get(session_id, ()))
+            loops = {
+                websocket: self._connection_loops.get(websocket)
+                for websocket in websockets
+            }
 
-        connection.keys.clear()
+        for websocket, loop in loops.items():
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda socket=websocket: asyncio.create_task(
+                            self._close_revoked(socket)
+                        )
+                    )
+                except RuntimeError:
+                    # The event loop may have stopped while revocation ran.
+                    self.disconnect(websocket, "general")
 
-    async def _close(self, connection: Connection, code: int) -> None:
-        self.disconnect(connection)
-
+    @staticmethod
+    async def _close_revoked(websocket: WebSocket) -> None:
         try:
-            await connection.websocket.close(code=code)
-        except Exception:  # gniazdo mogło już zostać zamknięte
+            await websocket.close(code=1008, reason="Session revoked")
+        except Exception:
             pass
 
-    async def send_to(self, key: str, message: dict) -> None:
-        for connection in list(self.groups.get(key, ())):
-            if connection.is_expired():
-                await self._close(connection, CLOSE_POLICY)
-                continue
+    async def broadcast(self, channel: str, message: dict):
+        with self._lock:
+            connections = self.connections.get(channel, set()).copy()
 
+        for websocket in connections:
             try:
-                await connection.websocket.send_json(message)
+                await websocket.send_json(message)
             except Exception:
-                self.disconnect(connection)
-
-    async def send_to_users(self, user_ids, message: dict) -> None:
-        for user_id in set(user_ids):
-            await self.send_to(user_key(user_id), message)
-
-    async def broadcast(self, key: str, message: dict) -> None:
-        await self.send_to(key, message)
-
-    async def close_session(self, token_hash: str) -> None:
-        """Zamyka wszystkie połączenia należące do danej sesji."""
-        seen: set[Connection] = set()
-
-        for members in list(self.groups.values()):
-            for connection in list(members):
-                if connection.token_hash == token_hash and connection not in seen:
-                    seen.add(connection)
-
-        for connection in seen:
-            await self._close(connection, CLOSE_POLICY)
-
-    def online_user_ids(self) -> set[int]:
-        return {
-            int(key.split(":", 1)[1])
-            for key in self.groups
-            if key.startswith("user:")
-        }
+                self.disconnect(websocket, channel)
 
 
 manager = ConnectionManager()

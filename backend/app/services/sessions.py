@@ -1,28 +1,18 @@
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models import UserSession
+from app.websockets.manager import manager
 from app.services.security import (
     generate_session_token,
     hash_session_token,
 )
 
 
-def purge_expired_sessions(db: Session) -> None:
-    """Usuwa wygasłe sesje, które nigdy nie zostały ponownie użyte."""
-    db.execute(
-        delete(UserSession).where(
-            UserSession.expires_at <= datetime.now(timezone.utc)
-        )
-    )
-    db.commit()
-
-
 def create_session(db: Session, user_id: int) -> tuple[str, UserSession]:
-    purge_expired_sessions(db)
     token = generate_session_token()
 
     session = UserSession(
@@ -58,8 +48,10 @@ def get_session(db: Session, token: str) -> UserSession | None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
 
     if expires_at <= datetime.now(timezone.utc):
+        session_id = session.id
         db.delete(session)
         db.commit()
+        manager.invalidate_session(session_id)
         return None
 
     return session
@@ -73,5 +65,7 @@ def delete_session(db: Session, token: str) -> None:
     )
 
     if session is not None:
+        session_id = session.id
         db.delete(session)
         db.commit()
+        manager.invalidate_session(session_id)
