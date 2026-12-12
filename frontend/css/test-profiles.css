@@ -1,0 +1,140 @@
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+:root {
+    color-scheme: dark;
+    --bg: #100d10;
+    --surface: rgba(35, 25, 30, 0.78);
+    --accent: #792a36;
+    --accent-hover: #963b49;
+    --text: #f5edf0;
+    --muted: #a99ba1;
+    --border: rgba(255, 255, 255, 0.09);
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    min-height: 100vh;
+    margin: 0;
+    padding: 48px 20px;
+    font-family: Inter, sans-serif;
+    color: var(--text);
+    background:
+    radial-gradient(ellipse at 15% 10%, rgba(121, 42, 54, 0.25), transparent 45%),
+    radial-gradient(ellipse at 85% 90%, rgba(80, 30, 48, 0.18), transparent 45%),
+    var(--bg);
+}
+
+h1 {
+    max-width: 900px;
+    margin: 0 auto 25px;
+    font-size: 30px;
+    letter-spacing: -1px;
+}
+
+nav {
+    max-width: 900px;
+    margin: 0 auto 30px;
+    display: flex;
+    gap: 24px;
+    flex-wrap: wrap;
+}
+
+nav a {
+    color: #d6aeb5;
+    font-size: 14px;
+    text-decoration: none;
+    transition: color 0.2s;
+}
+
+nav a:hover {
+    color: white;
+}
+
+section {
+    width: 100%;
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 30px;
+    border: 1px solid var(--border);
+    border-radius: 24px;
+    background: var(--surface);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    box-shadow: 0 20px 70px rgba(0, 0, 0, 0.28);
+}
+
+h2 {
+    margin: 0 0 24px;
+    font-size: 20px;
+}
+
+form {
+    display: flex;
+    gap: 12px;
+}
+
+input {
+    min-width: 0;
+    flex: 1;
+    padding: 14px 16px;
+    color: var(--text);
+    font: inherit;
+    font-size: 14px;
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    outline: none;
+    background: rgba(0, 0, 0, 0.22);
+}
+
+input:focus {
+    border-color: var(--accent-hover);
+}
+
+button {
+    padding: 13px 20px;
+    color: white;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    border: 0;
+    border-radius: 13px;
+    background: var(--accent);
+    cursor: pointer;
+    transition: background 0.2s, transform 0.2s;
+}
+
+button:hover {
+    background: var(--accent-hover);
+}
+
+button:active {
+    transform: scale(0.97);
+}
+
+#status {
+margin: 18px 0 0;
+color: #d6aeb5;
+font-size: 13px;
+}
+
+@media (max-width: 600px) {
+    body {
+        padding: 28px 14px;
+    }
+
+    h1 {
+        font-size: 25px;
+    }
+
+    section {
+        padding: 22px 18px;
+    }
+
+    form {
+        flex-direction: column;
+    }
+}

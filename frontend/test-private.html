@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101012">
+  <title>Szept — rozmowy prywatne</title>
+  <link rel="stylesheet" href="/static/css/test-private.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>Szept</h1>
+    <nav>
+      <a href="/test-chat">Kanał general</a>
+      <a href="/test-contacts">Znajomi</a>
+      <a href="/test-private"><strong>Rozmowy</strong></a>
+    </nav>
+    <span id="conn">łączenie…</span>
+  </header>
+
+  <div class="app" id="app">
+    <aside class="sidebar">
+      <h2>Rozmowy</h2>
+      <div id="conversations"></div>
+      <h2>Nowa rozmowa z kontaktem</h2>
+      <div id="contacts"></div>
+    </aside>
+
+    <section class="chat">
+      <div class="chat-header">
+        <button id="back" type="button">←</button>
+        <div>
+          <div class="title" id="chat-title">Wybierz rozmowę</div>
+          <div class="typing" id="typing"></div>
+        </div>
+      </div>
+      <ul id="messages"><li class="placeholder">Wybierz rozmowę lub kontakt z listy.</li></ul>
+      <div id="notice"></div>
+      <form class="composer" id="composer">
+        <input id="input" maxlength="4000" autocomplete="off" placeholder="Napisz wiadomość…" disabled>
+        <button class="primary" id="send" disabled>Wyślij</button>
+      </form>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    const $ = (id) => document.getElementById(id);
+    const state = { me: null, other: null, conversationId: null, canSend: false,
+                    shown: new Set(), oldestId: null, ws: null, attempts: 0, timer: null };
+
+    async function api(url, options = {}) {
+      const response = await fetch(url, {
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        ...options,
+      });
+      if (!response.ok) {
+        let detail = "Błąd " + response.status;
+        try { const body = await response.json(); if (typeof body.detail === "string") detail = body.detail; } catch {}
+        const error = new Error(detail); error.status = response.status; throw error;
+      }
+      return response.status === 204 ? null : response.json();
+    }
+
+    const initial = (user) => (user.display_name || user.nickname || "?").slice(0, 1).toUpperCase();
+    const fmtTime = (iso) => new Date(iso).toLocaleTimeString("pl-PL", { hour: "2-digit", minute: "2-digit" });
+
+    function userButton(user, preview, active) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "item" + (active ? " active" : "");
+      const avatar = document.createElement("div"); avatar.className = "avatar"; avatar.textContent = initial(user);
+      const meta = document.createElement("div"); meta.className = "meta";
+      const name = document.createElement("div"); name.className = "name"; name.textContent = user.display_name || user.nickname;
+      meta.appendChild(name);
+      if (preview) { const p = document.createElement("div"); p.className = "preview"; p.textContent = preview; meta.appendChild(p); }
+      button.append(avatar, meta);
+      button.addEventListener("click", () => openChat(user));
+      return button;
+    }
+
+    async function refreshSidebar() {
+      const [conversations, contacts] = await Promise.all([api("/api/conversations"), api("/api/contacts")]);
+      const list = $("conversations"); list.replaceChildren();
+      if (!conversations.length) { const e = document.createElement("div"); e.className = "empty"; e.textContent = "Brak rozmów."; list.appendChild(e); }
+      for (const c of conversations) {
+        const mine = c.last_message.sender_id === state.me.id ? "Ty: " : "";
+        list.appendChild(userButton(c.user, mine + c.last_message.content, state.other && state.other.id === c.user.id));
+      }
+      const withConversation = new Set(conversations.map((c) => c.user.id));
+      const box = $("contacts"); box.replaceChildren();
+      const fresh = contacts.filter((c) => !withConversation.has(c.user_id));
+      if (!fresh.length) { const e = document.createElement("div"); e.className = "empty"; e.textContent = "Brak kontaktów bez rozmowy."; box.appendChild(e); }
+      for (const c of fresh) box.appendChild(userButton({ id: c.user_id, nickname: c.nickname, display_name: c.display_name }, null, state.other && state.other.id === c.user_id));
+    }
+
+    function addBubble(message, prepend = false) {
+      if (state.shown.has(message.id)) return;
+      state.shown.add(message.id);
+      const item = document.createElement("li");
+      item.className = "bubble" + (message.sender_id === state.me.id ? " mine" : "");
+      item.textContent = message.content;
+      const time = document.createElement("time"); time.dateTime = message.created_at; time.textContent = fmtTime(message.created_at);
+      item.appendChild(time);
+      const list = $("messages");
+      const older = $("older");
+      if (prepend) list.insertBefore(item, older ? older.nextSibling : list.firstChild); else list.appendChild(item);
+      state.oldestId = state.oldestId === null ? message.id : Math.min(state.oldestId, message.id);
+    }
+
+    function scrollDown() { const l = $("messages"); l.scrollTop = l.scrollHeight; }
+
+    function setComposer() {
+      $("input").disabled = $("send").disabled = !(state.other && state.canSend);
+      $("notice").textContent = state.other && !state.canSend
+        ? "Nie możesz pisać do tego użytkownika. Dodaj go do kontaktów (historia pozostaje widoczna)." : "";
+    }
+
+    async function openChat(user) {
+      state.other = user; state.shown.clear(); state.oldestId = null; $("typing").textContent = "";
+      $("chat-title").textContent = user.display_name || user.nickname;
+      $("app").classList.add("chat-open");
+      const list = $("messages"); list.replaceChildren();
+      try {
+        const info = await api("/api/conversations/with/" + user.id);
+        state.conversationId = info.conversation_id; state.canSend = info.can_send;
+        if (state.conversationId) {
+          const page = await api(`/api/conversations/${state.conversationId}/messages?limit=50`);
+          if (page.length === 50) addOlderButton();
+          page.forEach((m) => addBubble(m));
+        } else {
+          const e = document.createElement("li"); e.className = "placeholder"; e.id = "fresh";
+          e.textContent = "Rozmowa powstanie po wysłaniu pierwszej wiadomości."; list.appendChild(e);
+        }
+      } catch (error) { $("notice").textContent = error.message; state.canSend = false; }
+      setComposer(); scrollDown(); refreshSidebar(); $("input").focus();
+    }
+
+    function addOlderButton() {
+      const li = document.createElement("li"); li.id = "older"; li.style.alignSelf = "center";
+      const button = document.createElement("button"); button.type = "button"; button.textContent = "Starsze wiadomości";
+      button.addEventListener("click", async () => {
+        const page = await api(`/api/conversations/${state.conversationId}/messages?limit=50&before_id=${state.oldestId}`);
+        [...page].reverse().forEach((m) => addBubble(m, true));
+        if (page.length < 50) li.remove();
+      });
+      li.appendChild(button); $("messages").appendChild(li);
+    }
+
+    // --- WebSocket ---
+    function setConn(text, ok) { const c = $("conn"); c.textContent = text; c.className = ok ? "ok" : ""; }
+
+    function connect() {
+      if (state.ws && state.ws.readyState <= 1) return;
+      const ws = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/conversations`);
+      state.ws = ws;
+      ws.onopen = () => { state.attempts = 0; setConn("połączono", true); };
+      ws.onclose = () => {
+        setConn("rozłączono — ponawianie…", false);
+        const delay = Math.min(1000 * 2 ** state.attempts++, 30000);
+        clearTimeout(state.timer); state.timer = setTimeout(connect, delay);
+      };
+      ws.onmessage = (event) => {
+        let frame; try { frame = JSON.parse(event.data); } catch { return; }
+        if (frame.type === "message") onMessage(frame);
+        else if (frame.type === "typing" && state.other && frame.from_user_id === state.other.id) showTyping();
+        else if (frame.type === "error") $("notice").textContent = frame.detail;
+      };
+    }
+
+    function onMessage(message) {
+      const peer = message.sender_id === state.me.id ? null : message.sender_id;
+      const inOpenChat = state.other && (
+        message.conversation_id === state.conversationId ||
+        (!state.conversationId && (peer === state.other.id || message.sender_id === state.me.id)));
+      if (inOpenChat) {
+        const fresh = $("fresh"); if (fresh) fresh.remove();
+        state.conversationId = message.conversation_id;
+        addBubble(message); scrollDown();
+        if (peer !== null) $("typing").textContent = "";
+      }
+      refreshSidebar();
+    }
+
+    let typingTimer = null;
+    function showTyping() {
+      $("typing").textContent = "pisze…";
+      clearTimeout(typingTimer); typingTimer = setTimeout(() => { $("typing").textContent = ""; }, 3000);
+    }
+
+    let lastTypingSent = 0;
+    $("input").addEventListener("input", () => {
+      const now = Date.now();
+      if (state.other && state.canSend && state.ws && state.ws.readyState === 1 && now - lastTypingSent > 2000) {
+        lastTypingSent = now; state.ws.send(JSON.stringify({ type: "typing", to_user_id: state.other.id }));
+      }
+    });
+
+    $("composer").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const content = $("input").value.trim();
+      if (!content || !state.other || !state.canSend) return;
+      $("notice").textContent = "";
+      if (state.ws && state.ws.readyState === 1) {
+        state.ws.send(JSON.stringify({ type: "send", to_user_id: state.other.id, content, client_id: String(Date.now()) }));
+        $("input").value = "";
+      } else {
+        try { await api(`/api/conversations/with/${state.other.id}/messages`, { method: "POST", body: JSON.stringify({ content }) }); $("input").value = ""; }
+        catch (error) { $("notice").textContent = error.message; }
+      }
+    });
+
+    $("back").addEventListener("click", () => $("app").classList.remove("chat-open"));
+
+    (async () => {
+      try { state.me = await api("/api/auth/me"); }
+      catch {
+        document.body.replaceChildren();
+        const p = document.createElement("p"); p.style.padding = "24px";
+        const a = document.createElement("a"); a.href = "/test-chat"; a.textContent = "Zaloguj się";
+        p.append(a, " aby korzystać z rozmów prywatnych."); document.body.appendChild(p); return;
+      }
+      await refreshSidebar(); connect();
+      const withId = new URLSearchParams(location.search).get("user");
+      if (withId) { try { const u = await api("/api/users/" + Number(withId)); openChat(u); } catch {} }
+    })();
+  })();
+  </script>
+</body>
+</html>

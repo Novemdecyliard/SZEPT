@@ -1,0 +1,453 @@
+
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Szept — test czatu</title>
+  <link rel="stylesheet" href="/static/css/test-chat.css">
+</head>
+<body>
+<nav>
+    <a href="/test-contacts">Znajomi</a>
+    <a href="/test-private">Rozmowy prywatne</a>
+    <a href="/debug" id="debug-link" hidden>Debug</a>
+</nav>
+<script>
+async function checkAdminAccess() {
+    const debugLink = document.getElementById("debug-link");
+
+    try {
+        const response = await fetch("/api/auth/me", {
+            credentials: "same-origin"
+        });
+
+        if (!response.ok) return;
+
+        const user = await response.json();
+        debugLink.hidden = !user.is_admin;
+
+    } catch (error) {
+        debugLink.hidden = true;
+    }
+}
+
+checkAdminAccess();
+</script>
+  <h1>Szept — kanał general</h1>
+
+  <!-- LOGOWANIE -->
+  <section id="login-section">
+    <h2>Logowanie</h2>
+
+    <form id="login-form">
+      <input
+        id="identifier"
+        placeholder="E-mail lub nickname"
+        required
+      >
+
+      <input
+        id="password"
+        type="password"
+        placeholder="Hasło"
+        required
+      >
+
+      <button type="submit">Zaloguj</button>
+    </form>
+
+    <p id="login-status"></p>
+
+    <button type="button" id="show-register">
+      Nie masz konta? Zarejestruj się
+    </button>
+  </section>
+
+  <!-- REJESTRACJA -->
+  <section id="register-section" hidden>
+    <h2>Rejestracja</h2>
+
+    <form id="register-form">
+      <input
+        id="register-email"
+        type="email"
+        placeholder="Adres e-mail"
+        required
+      >
+
+      <input
+        id="register-nickname"
+        placeholder="Nick"
+        minlength="3"
+        maxlength="32"
+        pattern="[A-Za-z0-9_]+"
+        title="Nick może zawierać tylko litery, cyfry i podkreślenia."
+        required
+      >
+
+      <input
+        id="register-password"
+        type="password"
+        placeholder="Hasło (minimum 10 znaków)"
+        minlength="10"
+        maxlength="128"
+        required
+      >
+
+      <input
+        id="register-confirm-password"
+        type="password"
+        placeholder="Powtórz hasło"
+        required
+      >
+
+      <label>
+        <input
+          id="accept-terms"
+          type="checkbox"
+          required
+        >
+        Akceptuję regulamin.
+      </label>
+
+      <button type="submit">Utwórz konto</button>
+    </form>
+
+    <p id="register-status"></p>
+
+    <button type="button" id="show-login">
+      Masz już konto? Zaloguj się
+    </button>
+  </section>
+
+  <!-- CZAT -->
+  <section id="chat-section" hidden>
+    <p id="connection-status">Łączenie...</p>
+
+    <h2>Wiadomości</h2>
+    <ul id="messages"></ul>
+
+    <form id="message-form">
+      <input
+        id="message-input"
+        maxlength="4000"
+        placeholder="Napisz wiadomość..."
+        required
+      >
+
+      <button type="submit">Wyślij</button>
+    </form>
+
+    <button id="logout-button">Wyloguj</button>
+  </section>
+
+  <script>
+    const loginSection = document.querySelector("#login-section");
+    const registerSection = document.querySelector("#register-section");
+    const chatSection = document.querySelector("#chat-section");
+
+    const loginStatus = document.querySelector("#login-status");
+    const registerStatus = document.querySelector("#register-status");
+    const connectionStatus = document.querySelector("#connection-status");
+    const messagesList = document.querySelector("#messages");
+
+    let ws = null;
+    let reconnectTimer = null;
+    let reconnectAttempts = 0;
+    let manuallyDisconnected = false;
+
+    const displayedMessages = new Set();
+
+    // PRZEŁĄCZANIE LOGOWANIA I REJESTRACJI
+
+    document.querySelector("#show-register").addEventListener("click", () => {
+      loginSection.hidden = true;
+      registerSection.hidden = false;
+    });
+
+    document.querySelector("#show-login").addEventListener("click", () => {
+      registerSection.hidden = true;
+      loginSection.hidden = false;
+    });
+
+    // WYŚWIETLANIE CZATU
+
+    function showChat() {
+      loginSection.hidden = true;
+      registerSection.hidden = true;
+      chatSection.hidden = false;
+
+      loadMessages();
+      connectWebSocket();
+    }
+
+    // WCZYTYWANIE WIADOMOŚCI
+
+    async function loadMessages() {
+      const response = await fetch("/api/messages");
+
+      if (!response.ok) return;
+
+      const messages = await response.json();
+
+      for (const message of messages) {
+        displayMessage(message);
+      }
+    }
+
+    function displayMessage(message) {
+      if (displayedMessages.has(message.id)) return;
+
+      displayedMessages.add(message.id);
+
+      const item = document.createElement("li");
+
+      item.textContent =
+        `[${message.sender_name || "Użytkownik " + message.sender_id}] ` +
+        message.content;
+
+      messagesList.appendChild(item);
+    }
+
+    // WEBSOCKET
+
+    function connectWebSocket() {
+      if (manuallyDisconnected) return;
+
+      if (ws && (
+        ws.readyState === WebSocket.CONNECTING ||
+        ws.readyState === WebSocket.OPEN
+      )) {
+        return;
+      }
+
+      const protocol =
+        location.protocol === "https:" ? "wss:" : "ws:";
+
+      ws = new WebSocket(
+        `${protocol}//${location.host}/ws/channels/general`
+      );
+
+      ws.onopen = () => {
+        reconnectAttempts = 0;
+
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+
+        connectionStatus.textContent = "Połączono";
+      };
+
+      ws.onclose = () => {
+        connectionStatus.textContent =
+          "Rozłączono — ponawianie połączenia...";
+
+        scheduleReconnect();
+      };
+
+      ws.onerror = () => {
+        connectionStatus.textContent =
+          "Błąd połączenia — ponawianie...";
+      };
+
+      ws.onmessage = (event) => {
+        const message = JSON.parse(event.data);
+
+        if (message.type === "message") {
+          displayMessage(message);
+        }
+
+        if (message.type === "history_cleared") {
+          displayedMessages.clear();
+          messagesList.replaceChildren();
+
+          const item = document.createElement("li");
+          item.textContent =
+            `Historia kanału została wyczyszczona przez ${message.by}.`;
+
+          messagesList.appendChild(item);
+        }
+
+        if (message.type === "error") {
+          connectionStatus.textContent = message.detail;
+        }
+      };
+    }
+
+    // PONOWNE ŁĄCZENIE
+
+    function scheduleReconnect() {
+      if (manuallyDisconnected || reconnectTimer) return;
+
+      reconnectAttempts++;
+
+      const delay = Math.min(
+        1000 * 2 ** (reconnectAttempts - 1),
+        30000
+      );
+
+      connectionStatus.textContent =
+        `Rozłączono — ponowna próba za ${delay / 1000} s`;
+
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectWebSocket();
+      }, delay);
+    }
+
+    // LOGOWANIE
+
+    document.querySelector("#login-form").addEventListener(
+      "submit",
+      async (event) => {
+        event.preventDefault();
+
+        loginStatus.textContent = "";
+
+        try {
+          const response = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              identifier: document.querySelector("#identifier").value,
+              password: document.querySelector("#password").value
+            })
+          });
+
+          if (response.ok) {
+            manuallyDisconnected = false;
+            reconnectAttempts = 0;
+
+            showChat();
+          } else {
+            loginStatus.textContent =
+              "Nieprawidłowy login lub hasło.";
+          }
+        } catch {
+          loginStatus.textContent =
+            "Nie udało się połączyć z serwerem.";
+        }
+      }
+    );
+
+    // REJESTRACJA
+
+    document.querySelector("#register-form").addEventListener(
+      "submit",
+      async (event) => {
+        event.preventDefault();
+
+        registerStatus.textContent = "";
+
+        const password =
+          document.querySelector("#register-password").value;
+
+        const confirmPassword =
+          document.querySelector("#register-confirm-password").value;
+
+        if (password !== confirmPassword) {
+          registerStatus.textContent =
+            "Hasła nie są identyczne.";
+          return;
+        }
+
+        try {
+          const response = await fetch("/api/auth/register", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              email: document.querySelector("#register-email").value,
+              nickname: document.querySelector("#register-nickname").value,
+              password: password,
+              confirm_password: confirmPassword,
+              accept_terms: document.querySelector("#accept-terms").checked
+            })
+          });
+
+          if (response.ok) {
+            manuallyDisconnected = false;
+            reconnectAttempts = 0;
+
+            registerStatus.textContent = "";
+            showChat();
+          } else {
+            const error = await response.json();
+            const detail = error.detail;
+
+            registerStatus.textContent =
+              Array.isArray(detail)
+                ? detail.map(item => item.msg).join(" ")
+                : detail || "Nie udało się utworzyć konta.";
+          }
+        } catch {
+          registerStatus.textContent =
+            "Nie udało się połączyć z serwerem.";
+        }
+      }
+    );
+
+    // WYSYŁANIE WIADOMOŚCI
+
+    document.querySelector("#message-form").addEventListener(
+      "submit",
+      (event) => {
+        event.preventDefault();
+
+        const input = document.querySelector("#message-input");
+        const content = input.value.trim();
+
+        if (!content || !ws || ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+
+        ws.send(JSON.stringify({ content }));
+        input.value = "";
+      }
+    );
+
+    // WYLOGOWANIE
+
+    document.querySelector("#logout-button").addEventListener(
+      "click",
+      async () => {
+        manuallyDisconnected = true;
+
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+
+        if (ws) {
+          ws.close();
+          ws = null;
+        }
+
+        await fetch("/api/auth/logout", {
+          method: "POST"
+        });
+
+        displayedMessages.clear();
+        messagesList.replaceChildren();
+
+        chatSection.hidden = true;
+        registerSection.hidden = true;
+        loginSection.hidden = false;
+
+        loginStatus.textContent = "";
+        registerStatus.textContent = "";
+      }
+    );
+
+    // SPRAWDZANIE SESJI
+
+    fetch("/api/auth/me").then(response => {
+      if (response.ok) {
+        showChat();
+      }
+    });
+
+  </script>
+</body>
+</html>

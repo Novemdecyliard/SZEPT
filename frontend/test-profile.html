@@ -1,0 +1,168 @@
+
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Szept — profil użytkownika</title>
+    <link rel="stylesheet" href="/static/css/test-profile.css">
+</head>
+<body>
+
+    <h1>Profil użytkownika</h1>
+
+    <nav>
+        <a href="/test-chat">Czat</a>
+        <a href="/test-contacts">Znajomi</a>
+    </nav>
+
+    <main id="profile-section">
+
+        <div id="profile-avatar">?</div>
+
+        <h2 id="profile-display-name">Ładowanie profilu...</h2>
+
+        <p id="profile-nickname"></p>
+
+        <p id="profile-bio"></p>
+
+        <div id="profile-actions">
+            <button id="contact-button" hidden></button>
+        </div>
+
+        <p id="profile-status"></p>
+
+    </main>
+
+    <script>
+        const profileAvatar = document.getElementById("profile-avatar");
+        const profileDisplayName = document.getElementById("profile-display-name");
+        const profileNickname = document.getElementById("profile-nickname");
+        const profileBio = document.getElementById("profile-bio");
+        const profileStatus = document.getElementById("profile-status");
+        const contactButton = document.getElementById("contact-button");
+
+        let currentProfileId = null;
+        let isContact = false;
+
+        function setProfileStatus(message) {
+            profileStatus.textContent = message;
+        }
+
+        async function apiRequest(url, options = {}) {
+            const response = await fetch(url, {
+                ...options,
+                credentials: "same-origin"
+            });
+
+            if (response.status === 204) {
+                return null;
+            }
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.detail || "Wystąpił błąd.");
+            }
+
+            return data;
+        }
+
+        async function setupContactButton(profileId) {
+            const [me, contacts] = await Promise.all([
+                apiRequest("/api/auth/me"),
+                apiRequest("/api/contacts")
+            ]);
+
+            if (Number(me.id) === Number(profileId)) {
+                contactButton.hidden = true;
+                return;
+            }
+
+            isContact = contacts.some(
+                contact => Number(contact.user_id) === Number(profileId)
+            );
+
+            contactButton.hidden = false;
+            contactButton.textContent = isContact
+                ? "Usuń znajomego"
+                : "Dodaj do znajomych";
+        }
+
+        contactButton.addEventListener("click", async () => {
+            if (currentProfileId === null) return;
+
+            contactButton.disabled = true;
+
+            try {
+                if (isContact) {
+                    await apiRequest(`/api/contacts/${currentProfileId}`, {
+                        method: "DELETE"
+                    });
+
+                    setProfileStatus("Usunięto znajomego.");
+                } else {
+                    await apiRequest(`/api/contacts/${currentProfileId}`, {
+                        method: "POST"
+                    });
+
+                    setProfileStatus("Dodano znajomego.");
+                }
+
+                await setupContactButton(currentProfileId);
+
+            } catch (error) {
+                setProfileStatus(error.message);
+            } finally {
+                contactButton.disabled = false;
+            }
+        });
+
+        async function loadProfile() {
+            const params = new URLSearchParams(window.location.search);
+            const userId = params.get("id");
+
+            if (!userId || !/^\d+$/.test(userId)) {
+                profileDisplayName.textContent = "Nieprawidłowy profil";
+                setProfileStatus("Brak poprawnego ID użytkownika.");
+                return;
+            }
+
+            currentProfileId = Number(userId);
+
+            try {
+                const data = await apiRequest(`/api/users/${userId}`);
+
+                profileDisplayName.textContent = data.display_name;
+                profileNickname.textContent = `@${data.nickname}`;
+                profileBio.textContent = data.bio || "Ten użytkownik nie ma jeszcze opisu.";
+
+                profileAvatar.textContent = data.display_name
+                    ? data.display_name.charAt(0).toUpperCase()
+                    : "?";
+
+                if (data.avatar_path) {
+                    profileAvatar.textContent = "";
+
+                    const avatar = document.createElement("img");
+                    avatar.src = data.avatar_path;
+                    avatar.alt = "Avatar użytkownika";
+
+                    profileAvatar.appendChild(avatar);
+                }
+
+                await setupContactButton(currentProfileId);
+
+                setProfileStatus("");
+
+            } catch (error) {
+                profileDisplayName.textContent = "Nie udało się załadować profilu";
+                setProfileStatus(error.message);
+            }
+        }
+
+        loadProfile();
+    </script>
+
+</body>
+</html>
